@@ -357,6 +357,7 @@ namespace kleos{
         }
         // Note every symmetric memory allocation's size has to be identical across all PEs
         auto* flags = static_cast<flagsType*>(nvshmem_calloc(flagElems, sizeof(flagsType)));
+        // printf("Yuhan!!! heapElems=  %u", heapElems);
         auto* sHeap = static_cast<cuda::std::byte*>(nvshmem_align(16, heapElems * sizeof(Element)));
         KLEOS_ASSERT(flags != nullptr, "nvshmem_calloc failed");
         KLEOS_ASSERT(sHeap != nullptr, "nvshmem_align failed");

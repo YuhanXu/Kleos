@@ -65,11 +65,12 @@ namespace kleos::packet {
         constexpr auto oT = E * sizeof(PEL);
         auto* __restrict__ seC = CAST_TO(uint, workspace + oT);
 
+        // 从bookkeeping复制专家路由信息到共享内存
         #pragma unroll
         for (uint i = threadIdx.x; i < E; i += threads) {
             // TODO eliminate bank conflicts
-            CAST_TO(PEL, workspace)[i] = eL[i];
-            seC[i] = eC[i];
+            CAST_TO(PEL, workspace)[i] = eL[i]; // 专家路由表
+            seC[i] = eC[i]; // 专家token计数
         }
         constexpr auto oT2 = oT + E * sizeof(uint);
         auto* __restrict__ sPTT = CAST_TO(uint, workspace + oT2);
@@ -102,15 +103,16 @@ namespace kleos::packet {
         const auto sC = cute::make_tensor(cute::make_smem_ptr(CAST_TO(uint, workspace + pZ)),
             cute::Layout<cute::Shape<cute::Int<threads>, cute::Int<batch>>>{});
         cutlass::AlignedArray<uint, batch> rTID{};
+        // 对每个专家进行数据分发
         #pragma unroll
         for (uint i = 0; i < exL; ++i) {
             // We do this swizzling to mitigate potential congestion during communication
             const auto swizzleIdx = (i + superBlockIdx) % exL;
             if (const auto expertIdx = superBlockIdx + swizzleIdx * numSuperBlocks; expertIdx < E) {
-                const auto lI = enL[expertIdx];
+                const auto lI = enL[expertIdx]; // 获取专家路由信息
                 const auto flagOffset = epRank * lI.nLocalExperts + lI.expertLocalIdx;
                 const auto routedTokens = d == DropTokens::yes ?
-                    cute::min(lI.eC, EC) : lI.eC;
+                    cute::min(lI.eC, EC) : lI.eC; // 计算分配给该专家的token数
                 auto* __restrict__ peerHeap = lI.isRemote ?
                     heap::advance<0, 0>(sHeap, lI.peer, lI.expertLocalIdx) :
                 heap::advance<0, 1>(lI.remoteSHeap, epRank, lI.expertLocalIdx);
@@ -127,12 +129,16 @@ namespace kleos::packet {
                             sC(threadIdx.x, k) = tokenIdx;
                         }
                     }
+                    // 复制token激活值到专家缓冲区
+                    // 双缓冲实现的关键部分
                     for (uint j = 0; j < trips; ++j) {
+                        // 1. 当前批次处理：共享内存 -> 寄存器
                         // shared -> registers
                         #pragma unroll
                         for (uint k = 0; k < batch; ++k) {
                             rTID[k] = sC(threadIdx.x, k);
                         }
+                        // 2. 预取下一批次：全局内存 -> 共享内存 (与当前处理重叠)
                         if (j + 1 < trips) {
                             // if needed, start loads for the next batch after draining shared memory
                             // global -> shared
@@ -144,6 +150,7 @@ namespace kleos::packet {
                             }
                         }
                         // Communicate these tokens
+                        // 3. 当前批次数据传输：寄存器 -> 目标缓冲区
                         #pragma unroll
                         for (uint k = 0; k < batch; ++k) {
                             const auto tokenIdx = rTID[k];
@@ -204,6 +211,7 @@ namespace kleos::packet {
                         }
                     }
                     __syncthreads();
+                    // 设置完成信号
                     if (!threadIdx.x) {
                         if (lI.isRemote) {
                             __threadfence();
@@ -218,6 +226,7 @@ namespace kleos::packet {
                                 lI.pTTt,
                                 rSeqBit
                             };
+                            // 远程专家使用NVSHMEM通信
                             if (lI.isRemote) {
                                 // do RDMA transfer + signal
                                 nvshmem_putmem_signal_nbi(
@@ -229,6 +238,7 @@ namespace kleos::packet {
                                     NVSHMEM_SIGNAL_SET,
                                     lI.pe);
                             }
+                            // 本地专家直接设置信号
                             else {
                                 // we've done the DMA transfer already, so we set the signal instead
                                 atomicExch_system(CAST_TO(ull_t, lI.remoteSFlags + flagOffset),
@@ -237,7 +247,8 @@ namespace kleos::packet {
                         }
                     }
                 }
-                else if (isLeader){
+                else if (isLeader){ // 当没有路由token时
+                    // 单线程发送noop包通知远程对等体
                     // single thread sends a noop packet to notify the remote peer
                     // Pack payload into a single signal word
                     const auto sigPayload = SignalPayload<PacketStage::initial>{
@@ -245,11 +256,13 @@ namespace kleos::packet {
                         lI.pTTt,
                         rSeqBit
                     };
+                    // 远程专家使用NVSHMEM通信
                     if (lI.isRemote) {
                         // transmit signal
                         nvshmemx_signal_op(flags + flagOffset,
                             *CONST_CAST_TO(flagsType, &sigPayload), NVSHMEM_SIGNAL_SET, lI.pe);
                     }
+                    // 本地专家直接设置信号
                     else {
                         // Better to use below than the volatile
                         // write operation used in the public-facing API

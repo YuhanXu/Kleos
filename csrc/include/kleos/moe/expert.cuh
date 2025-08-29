@@ -6,6 +6,22 @@
  * See the LICENSE file in the root directory for full terms.
  */
 
+/**
+ * @file expert.cuh
+ * @brief Expert implementation for Mixture of Experts (MoE)
+ * 
+ * This file contains the core expert implementation including:
+ * - Fused GEMM-Scale-Transform (fGST) operation
+ * - Expert forward pass with two-stage computation
+ * - Flexible synchronization mechanisms (barrier and flag-based)
+ * - Performance measurement capabilities
+ * 
+ * The implementation is optimized for CUDA architectures with:
+ * - Efficient shared memory usage
+ * - Asynchronous execution
+ * - Support for both single and multi-threaded combining
+ */
+
 //
 // Created by oja7 on 1/28/25.
 //
@@ -23,6 +39,34 @@
 #include "../os/processor/gemm.cuh"
 #include "../os/processor/processor.cuh"
 namespace kleos {
+    /**
+     * @brief Fused GEMM-Scale-Transform operation
+     * @tparam BlockGEMM Block-level GEMM implementation
+     * @tparam N Projection dimension
+     * @tparam K Hidden dimension
+     * @tparam c Combine mode (single or multithreaded)
+     * @tparam elems Number of elements per thread
+     * @tparam Activations Activation matrix type
+     * @tparam Weights Weight matrix type  
+     * @tparam Output Output matrix type
+     * @tparam Bias Bias vector type
+     * 
+     * This function performs a fused operation of:
+     * 1. Matrix multiplication (GEMM)
+     * 2. Scaling with learned weights
+     * 3. Activation function application
+     * 4. Output combination
+     * 
+     * @param workspace Shared memory workspace
+     * @param mA Input activations
+     * @param mB Weight matrix
+     * @param mD Bias vector
+     * @param mC Output matrix
+     * @param scaleWeights Scaling weights pointer
+     * @param combineWeights Combining weights pointer  
+     * @param tileIdx Current tile index
+     * @param M Sequence length dimension
+     */
     template<
         typename BlockGEMM,
         unsigned int N,
@@ -191,22 +235,44 @@ namespace kleos {
         }
         __syncthreads();
     }
-    // Fused FFN
+    /**
+     * @brief Expert forward pass kernel
+     * @tparam u Barrier usage mode
+     * @tparam N Projection dimension
+     * @tparam K Hidden dimension
+     * @tparam Element Data type
+     * 
+     * This kernel implements the expert forward pass with:
+     * - Two-stage computation (up and down projections)
+     * - Flexible synchronization (barrier or flag-based)
+     * - Performance measurement
+     * 
+     * Mathematical operations:
+     * 1. Up projection: D = A * B1 + C1
+     * 2. Down projection: A = D * B2 + C2
+     * 
+     * @param M Sequence length dimension
+     * @param dB Device barrier (if barrier mode enabled)
+     * @param deviceThroughput Performance measurement pointer
+     * @param tileSync Tile synchronization array
+     * @param iP Input pointer (activations, weights, biases)
+     * @param oP Output pointer
+     * @param skip Whether to skip performance measurement
+     */
     template<
         UseBarrier u = UseBarrier::no,
         unsigned int N,
         unsigned int K,
         typename Element
     >
-    /// D = A * B1 + C1
-    /// A = D * B2 + C2
     __global__ __maxnreg__(ACC::PeakHardware::registers::value) void expert(
-        const __grid_constant__ unsigned int M,
-        cuda::barrier<cuda::thread_scope_device>* __restrict__ dB,
-        float* __restrict__ deviceThroughput, uint* __restrict__ tileSync,
-        const Element* __restrict__ iP /* A, B, D, S, W*/,
-        Element* __restrict__ oP /*C*/,
-        const bool skip = true) {
+        const __grid_constant__ unsigned int M, // Sequence length dimension
+        cuda::barrier<cuda::thread_scope_device>* __restrict__ dB, // Device barrier
+        float* __restrict__ deviceThroughput, // Throughput measurement buffer
+        uint* __restrict__ tileSync, // Tile synchronization array
+        const Element* __restrict__ iP, // Input pointers: [activations, up weights, down weights, up bias, down bias, scale weights, combine weights]
+        Element* __restrict__ oP, // Output pointer
+        const bool skip = true) { // Skip performance measurement
         constexpr auto c = ACC::CM::value;
         constexpr unsigned int blocks = ACC::PeakHardware::OS::processorBlocks::value;
         constexpr unsigned int sharedSize = ACC::sharedSize::value;

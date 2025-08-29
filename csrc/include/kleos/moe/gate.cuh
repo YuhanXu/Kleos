@@ -10,8 +10,25 @@
 // Created by oja7 on 11/25/24.
 //
 
+/**
+ * @file gate.cuh
+ * @brief CUDA kernel implementation for Mixture of Experts (MoE) gating mechanism
+ * 
+ * This file contains the core implementation of the gating mechanism used in the 
+ * Mixture of Experts (MoE) architecture. It provides:
+ * - GateArgs struct templates for different reduction levels and job types
+ * - FusedGate template classes for fused GEMM-softmax-topK operations
+ * - Forward pass implementation for expert routing
+ * 
+ * The implementation supports both single-block and multi-block reduction strategies,
+ * as well as both inference and training modes.
+ */
+
 #ifndef GATE_CUH
 #define GATE_CUH
+
+/// @namespace kleos::gate
+/// @brief Namespace containing all gating mechanism implementations
 
 #include <cub/cub.cuh>
 #include <cuda/std/array>
@@ -21,6 +38,12 @@
 #include "../atomics.cuh"
 
 namespace kleos::gate {
+    /**
+     * @struct GateArgs
+     * @brief Template structure holding arguments for gating operations
+     * @tparam g Reduction level (singleBlock or multiBlock)
+     * @tparam j Job type (inference or training)
+     */
     template<
         GateReductionLevel g = GateReductionLevel::singleBlock,
         JobType j = JobType::inference
@@ -37,6 +60,7 @@ namespace kleos::gate {
             RingSoftmaxPayload* const&,
             RingTopKPayload* const&) : tP(_tP), eC(_eC) {}
     };
+    /// @brief Specialization for single-block reduction in training mode
     template<>
     struct GateArgs<GateReductionLevel::singleBlock, JobType::training> {
         TPS* __restrict__ tP;
@@ -52,6 +76,7 @@ namespace kleos::gate {
             RingTopKPayload* const&) :
         tP(_tP), eC(_eC), gMeC(_gMeC), gML(_gML) {}
     };
+    /// @brief Specialization for multi-block reduction in inference mode
     template<>
     struct GateArgs<GateReductionLevel::multiBlock, JobType::inference> {
         TPS* __restrict__ tP;
@@ -67,6 +92,7 @@ namespace kleos::gate {
             RingTopKPayload* const& _rTp) :
         tP(_tP), eC(_eC), bRsP(_bRsP), rTp(_rTp) {}
     };
+    /// @brief Specialization for multi-block reduction in training mode
     template<>
     struct GateArgs<GateReductionLevel::multiBlock, JobType::training> {
         TPS* __restrict__ tP;
@@ -86,6 +112,18 @@ namespace kleos::gate {
     };
     /// Fused GEMM, softmax, topKMask, and loss, assuming blocks >= tiles.N and no bias.
     /// Supporting the latter is trivial; the former requires a completely new algorithm
+    /**
+     * @struct FusedGate
+     * @brief Template structure implementing fused GEMM-softmax-topK operation
+     * @tparam g Reduction level (singleBlock or multiBlock)
+     * @tparam BlockGEMM Block-level GEMM implementation type
+     * 
+     * This structure implements the core gating operation that combines:
+     * - Matrix multiplication (GEMM)
+     * - Softmax normalization
+     * - Top-K expert selection
+     * All in a single fused kernel for maximum performance.
+     */
     template<
         GateReductionLevel g,
         typename BlockGEMM
@@ -102,6 +140,15 @@ namespace kleos::gate {
             unsigned int elems = ACC::STE::value,
             unsigned int sharedSize = ACC::PeakHardware::sharedMemory::value
         >
+        /**
+         * @brief Main operator implementing the fused gating operation
+         * @param activations Input activation matrix
+         * @param weights Weight matrix for gating
+         * @param routing Output routing matrix
+         * @param tileIdx Current tile index
+         * @param gArg Gate arguments structure
+         * @param gateScratch Scratchpad memory for intermediate results
+         */
         __device__ __forceinline__
         void operator()(
             const MatrixA& activations,
@@ -468,6 +515,10 @@ namespace kleos::gate {
     };
 
     // Special, nice case where N <= BLOCK_N
+    /**
+     * @brief Specialization for single-block reduction
+     * @tparam BlockGEMM Block-level GEMM implementation type
+     */
     template<
         typename BlockGEMM
     >
@@ -719,6 +770,22 @@ namespace kleos::gate {
         }
     };
 
+    /**
+     * @brief Forward pass for gating mechanism
+     * @tparam ElementC Type of matrix elements
+     * @tparam MatrixA Type of activation matrix
+     * @tparam MatrixB Type of weight matrix
+     * @tparam MatrixC Type of routing matrix
+     * @param activations Input activation matrix
+     * @param weights Weight matrix for gating
+     * @param routing Output routing matrix
+     * @param scratch Scratchpad memory for intermediate results
+     * 
+     * This function orchestrates the entire gating forward pass, including:
+     * - Dispatching fused GEMM-softmax-topK operations
+     * - Computing gate loss (in training mode)
+     * - Cleaning up communication flags (in multi-block mode)
+     */
     template<
         typename ElementC,
         typename MatrixA,

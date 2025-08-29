@@ -12,49 +12,71 @@
 
 #ifndef KLEOS_QUEUE_CUH
 #define KLEOS_QUEUE_CUH
+
+// 订阅者模式实现头文件
+// 负责处理分布式系统中的消息订阅和任务分发
+// 包含两个阶段的订阅处理：初始阶段(initial)和最终阶段(final)
+// 使用NVSHMEM实现跨GPU通信
 #include <nvshmem.h>
 
 #include "../types.cuh"
 #include "packet.cuh"
 
 namespace kleos::subscriber{
+    // 订阅者处理阶段枚举
     __device__
     enum class SubscriberStage {
-        initial,
-        final
+        initial,  // 初始阶段：处理远程GPU发送的初始任务
+        final     // 最终阶段：处理完成的任务结果
     };
 
-    // Self-correct Termination Bound
+    // 自修正终止边界函数(Self-correct Termination Bound)
+    // 用于动态调整任务终止条件，防止死锁
+    // 模板参数:
+    //   TN: 每个专家的任务数
+    //   TNx: 额外任务数
+    //   TCM: 每个专家的tile数
     template<
         unsigned int TN = ACC::TN::value,
         unsigned int TNx = ACC::TNx::value,
         unsigned int TCM = ACC::TCM::value
     >
     __device__ __forceinline__
-    void sTB(unsigned int* __restrict__ const& taskCount,
-        unsigned int* __restrict__ const& status,
-        const unsigned int& peer, const unsigned int& nLx,
-        const unsigned int& peerTaskTiles = 0U) {
+    void sTB(unsigned int* __restrict__ const& taskCount,  // 任务计数器
+        unsigned int* __restrict__ const& status,           // 状态数组
+        const unsigned int& peer,                           // 对等GPU索引
+        const unsigned int& nLx,                            // 本地专家数
+        const unsigned int& peerTaskTiles = 0U) {           // 对等GPU的任务tile数
+        // 使用原子测试和设置操作检查状态
         if (!atomicTAS<cuda::thread_scope_block>(status + peer)) {
+            // 计算多余的任务数并调整任务计数器
             const auto superfluous = (TN + TNx) * (nLx * TCM - peerTaskTiles);
             atomicSub_block(taskCount, superfluous);
         }
     }
 
-    // Below enforces consistency
-    // We cannot decouple the API, unfortunately,
-    // as the memory ordering mechanism is internal.
+    // 强制内存一致性(Enforce Memory Consistency)
+    // 使用NVSHMEM测试操作确保内存一致性
+    // 参数:
+    //   sSeqBit: 共享序列位指针
+    //   localSeqBit: 本地序列位值
     __device__ __forceinline__
-    void eMC(uint16_t* __restrict__ const& sSeqBit, const uint16_t& localSeqBit) {
+    void eMC(uint16_t* __restrict__ const& sSeqBit,  // 共享序列位指针
+        const uint16_t& localSeqBit) {               // 本地序列位值
+        // 使用NVSHMEM测试操作，当sSeqBit等于localSeqBit时返回
         nvshmem_ushort_test(sSeqBit, NVSHMEM_CMP_EQ, localSeqBit);
     }
 
+    // 订阅者模板类
+    // 模板参数:
+    //   s: 订阅阶段(initial/final)
+    //   subscriberCount: 订阅者数量
     template<
         SubscriberStage s,
         unsigned int subscriberCount
     >
     struct Subscribe {
-        static_assert(s == SubscriberStage::initial);
+        static_assert(s == SubscriberStage::initial);  // 当前只实现initial阶段
         template<
             typename ExpertsUp,
             typename ExpertsDown,
@@ -159,14 +181,14 @@ namespace kleos::subscriber{
                         if (!laneId) {
                             // self-correct the termination bound
                             sTB(taskCount, status, peerIdx, nLx, sP->totalTilesM);
-                            __threadfence_system();
+                            __threadfence_system();  // 确保内存可见性
                         }
                         __syncwarp();
                         auto* nFlags = pLI.remoteSFlags + gfSfC +
                             lXI.expertIndex * (ACC::TCM::value * ACC::TNx::value);
                         fPd(dA, pLI.remoteSHeap, nFlags, packet, sP->routedTokens,
                                 myLocalExIdx, pGB, weights, bias, peerIdx, pLI.pe,
-                                laneId, ltQHead, tQHead);
+                                laneId, ltQHead, tQHead);  // 直接读取其他GPU的显存
                     }
                     else {
                         if (!laneId) {
@@ -184,6 +206,8 @@ namespace kleos::subscriber{
         }
     };
 
+    // 最终阶段订阅者特化
+    // 处理已完成任务的信号和结果
     template<unsigned int subscriberCount>
     struct Subscribe<SubscriberStage::final, subscriberCount> {
         template<
@@ -330,7 +354,16 @@ namespace kleos::subscriber{
             }
         }
     };
-    /// Decode packets deposited
+    // 订阅者主循环函数
+    // 负责处理两个阶段的订阅任务
+    // 模板参数:
+    //   wSet: 工作集大小
+    //   subscriberCount: 订阅者数量(默认为SUBSCRIBERS)
+    //   ExpertsUp/ExpertsDown: 专家权重类型
+    //   BiasUp/BiasDown: 偏置类型
+    // 要求:
+    //   subscriberCount必须是warp大小的整数倍
+    //   wSet不能超过uint的位数
     template<
         unsigned int wSet,
         unsigned int subscriberCount = SUBSCRIBERS,
@@ -341,7 +374,7 @@ namespace kleos::subscriber{
     >
     requires(subscriberCount % WARP_SIZE == 0 && wSet <= sizeof(uint) * 8U)
     __device__ __forceinline__
-    void start(BitSet* __restrict__ const& bitSet,
+    void start(BitSet* __restrict__ const& bitSet,  // 位图集合，用于跟踪处理状态
         uint* __restrict__ const& workspace,
         uint16_t* __restrict__ const& sSeqBit,
         unsigned int* __restrict__ const& interrupt,

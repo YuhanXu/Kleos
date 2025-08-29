@@ -680,14 +680,16 @@ namespace kleos::processor{
                 if (!threadIdx.x) {
                     auto* __restrict__ tQSignal = pA.pDB;
                     // Grabs next task
+                    // 原子读取门铃信号
                     awaitNotification(tQSignal, &tqs, tqs.signal);
                     __threadfence();
                     // Eagerly indicate readiness for the next task as the above fence allows us to do so correctly
                     globalInterrupt = tqs.interrupt;
-                    atomicExch(pA.sQ, ready);
+                    atomicExch(pA.sQ, ready); // 通知调度器已就绪
                 }
                 // The below is necessary as it guarantees memory ordering
                 __syncwarp();
+                // 广播信号给所有线程
                 auto* __restrict__ tqsP = CAST_TO(ull_t, &tqs);
                 *tqsP = __shfl_sync(0xffffffff, *tqsP, 0);
                 const auto* __restrict__ gtQ = pA.tQ + tqs.decodeSig();

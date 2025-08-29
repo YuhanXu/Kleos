@@ -441,18 +441,16 @@ namespace kleos{
     /// Kleos Compile-time Config
     struct ACC {
         // Upper bound of allowable early exits
-        using AEE = cute::C<0U>;
-        using IDZ = cute::C<AEE::value + 1>;
+        using AEE = cute::C<0U>;  ///< 允许的提前退出上限(Allowable Early Exits)
+        using IDZ = cute::C<AEE::value + 1>;  ///< 初始化状态值(Initialization Delta Zero)
         // Below ensures we can represent all states in the given integer type
-        static_assert(2 * AEE::value <= cuda::std::numeric_limits<decltype(seqBit)>::max() - 3);
+        static_assert(2 * AEE::value <= cuda::std::numeric_limits<decltype(seqBit)>::max() - 3); ///< 确保状态值不溢出
         // TODO write a proof for the below in the paper
-        // sequence bit states necessary to break symmetry in forward or backward detection
-        // includes ground state
-        using SBS = cute::C<2U * (2U + AEE::value)>;
+        using SBS = cute::C<2U * (2U + AEE::value)>;  ///< 序列位状态数(Sequence Bit States)，用于打破前向/后向检测的对称性
         using GRL = cute::C<NUM_EXPERTS <= BLOCK_N ? GateReductionLevel::singleBlock :
-            GateReductionLevel::multiBlock>;
-        using TK = cute::C<E_TOP_K>;
-        using CM = cute::C<(E_TOP_K > 1) ? CombineMode::multithreaded : CombineMode::single>;
+            GateReductionLevel::multiBlock>;  ///< 门控归约级别(Gate Reduction Level)
+        using TK = cute::C<E_TOP_K>;          ///< Top-K专家数量
+        using CM = cute::C<(E_TOP_K > 1) ? CombineMode::multithreaded : CombineMode::single>; ///< 组合模式(Combine Mode)
         using ElementC = float;
         using Element = DType<DTYPE>::DT;
         using DTK = cute::C<DROP_TOKENS? DropTokens::yes : DropTokens::no>;
@@ -474,7 +472,7 @@ namespace kleos{
         using E = cute::C<NUM_EXPERTS>;
         using SZD = cute::C<1024 * 1024 * 1024UL>;
         //number of blocks within a dispatch superblock
-        using SBZ = cute::C<cute::max(cute::ceil_div(256U, cute::max(E::value, 4)), 2)>;
+        using SBZ = cute::C<cute::max(cute::ceil_div(256U, cute::max(E::value, 4)), 2)>; // 4
         using DBZ = cute::C<PeakHardware::OS::processorBlocks::value / SBZ::value * SBZ::value>;
         static_assert(E::value <= cuda::std::numeric_limits<uint16_t>::max());
         // padded expert dimension
@@ -695,51 +693,68 @@ namespace kleos{
     /// Includes length of data structures (arrays) and pointer arithmetic functions
     using BookType = unsigned int;
     struct __align__(16) Bookkeeping {
-        /// needed for free
+        /// needed for free - 用于释放内存的标志位指针
         flagsType* flags = nullptr;
+        /// Symmetric Heap - 对称堆内存指针，用于跨节点通信
         cuda::std::byte* sHeap = nullptr;
+        /// Task queue - 任务队列指针，存储待处理的任务
         Task* bookTask = nullptr;
+        /// Packet Encoding Lookup - 数据包编码查找表指针
         PEL* bookPEL = nullptr;
+        /// Peer Lookup Info - 对等节点查找信息指针
         PLI* bookPLI = nullptr;
+        /// Token-Probability-State - token概率状态指针
         TPS* bookTPS = nullptr;
+        /// Device Barrier - 设备范围同步屏障指针
         cuda::barrier<cuda::thread_scope_device>* bookDB = nullptr;
+        /// Task Queue Signal - 任务队列信号指针
         TQSignal* bookTQS = nullptr;
+        /// Ring Softmax Payload - 环形softmax负载指针
         RingSoftmaxPayload* bookRSP = nullptr;
+        /// Ring TopK Payload - 环形TopK负载指针
         RingTopKPayload* bookRTP = nullptr;
+        /// Expert Lookup Info - 专家查找信息指针
         ELI* bookELI = nullptr;
+        /// Base bookkeeping data - 基础簿记数据指针
         BookType* book = nullptr;
+        /// Element data buffer - 元素数据缓冲区指针
         cuda::std::byte* bookElement = nullptr;
+        /// Internal length total - 内部数据结构总长度
         unsigned long int ilt = 0U;
+        /// Global Task Queue Count Limit - 全局任务队列计数限制
         unsigned int gtQCl = 0U;
+        /// Total tasks - 总任务数
         unsigned int sT = 0U;
-        /// EP rank
+        /// EP rank - 当前专家并行组的rank编号
         uint rank = 0U;
-        /// EP world
+        /// EP world size - 专家并行组的总节点数
         uint world = 0U;
-        /// number of local experts
+        /// Number of local experts - 本地专家数量
         uint nLx = 0U;
-        /// expert slots
+        /// Expert slots - 专家槽位数
         uint xs = 0U;
+        /// Global factor scaling - 全局缩放因子
         uint gfSfC = 0U;
 
         __host__ __device__ __forceinline__
         Bookkeeping() = default;
 
         __host__ __forceinline__
-        explicit Bookkeeping(flagsType* const& _flags,
-            cuda::std::byte* const& _sHeap,
-            Task* const& _bookTask,
-            PEL* const& _bookPEL,
-            PLI* const& _bookPLI,
-            TPS* const& _bookTPS,
-            cuda::barrier<cuda::thread_scope_device>* const& _bookDB,
-            TQSignal* const& _bookTQS,
-            RingSoftmaxPayload* const& _bookRSP,
-            RingTopKPayload* const& _bookRTP,
-            ELI* const& _bookELI,
-            BookType* const& _book,
-            cuda::std::byte* const& _bookElement,
-            const EPG& ePgD) :
+        explicit Bookkeeping(
+            flagsType* const& _flags,           // 标志位指针，用于状态跟踪
+            cuda::std::byte* const& _sHeap,     // 共享堆内存指针
+            Task* const& _bookTask,             // 任务队列指针
+            PEL* const& _bookPEL,               // Packet Encoding Lookup 指针
+            PLI* const& _bookPLI,               // Peer Lookup Info 指针
+            TPS* const& _bookTPS,               // Token-Probability-State 指针
+            cuda::barrier<cuda::thread_scope_device>* const& _bookDB, // 设备范围屏障
+            TQSignal* const& _bookTQS,          // Task Queue Signal 指针
+            RingSoftmaxPayload* const& _bookRSP, // Ring Softmax Payload 指针
+            RingTopKPayload* const& _bookRTP,   // Ring TopK Payload 指针
+            ELI* const& _bookELI,               // Expert Lookup Info 指针
+            BookType* const& _book,             // 基础簿记数据指针
+            cuda::std::byte* const& _bookElement, // 元素数据指针
+            const EPG& ePgD) :                 // Expert Parallel Group 数据
                 flags(_flags),
                 sHeap(_sHeap),
                 bookTask(_bookTask),
@@ -753,27 +768,33 @@ namespace kleos{
                 bookELI(_bookELI),
                 book(_book),
                 bookElement(_bookElement),
-                rank(ePgD.epRank),
-                world(ePgD.epWorld),
-                nLx(ePgD.nLx),
-                xs(ePgD.expertSlots),
-                gfSfC(ePgD.epWorldM * ePgD.expertSlots){
-            constexpr auto TCM = ACC::TCM::value;
-            constexpr auto TN = ACC::TN::value;
-            constexpr auto TNx = ACC::TNx::value;
-            constexpr auto blocks = ACC::PeakHardware::OS::processorBlocks::value;
-            constexpr auto E = ACC::E::value;
+                rank(ePgD.epRank),              // 当前 rank
+                world(ePgD.epWorld),            // 总 world size
+                nLx(ePgD.nLx),                  // 本地专家数量
+                xs(ePgD.expertSlots),           // 专家槽位
+                gfSfC(ePgD.epWorldM * ePgD.expertSlots) // 全局因子
+        {
+            constexpr auto TCM = ACC::TCM::value;  // Tile Count M
+            constexpr auto TN = ACC::TN::value;    // Tile Count N
+            constexpr auto TNx = ACC::TNx::value;  // Tile Count N extended
+            constexpr auto blocks = ACC::PeakHardware::OS::processorBlocks::value; // 处理器块数
+            constexpr auto E = ACC::E::value;      // 专家数量
+            
             if constexpr (E > 1) {
+                // 计算全局任务队列计数限制
                 gtQCl = world * nLx * TCM;
-                // maximum gemm tiles/tasks scheduled by subscriber threads
+                
+                // 计算最大 GEMM 瓦片/任务数（由订阅线程调度）
                 static_assert(SUBSCRIBERS % WARP_SIZE == 0);
                 const auto tPS = cute::ceil_div(world * nLx, SUBSCRIBERS / WARP_SIZE) *
                         cute::ceil_div(TCM * TN, WARP_SIZE) +
                         cute::ceil_div(TCM * E, SUBSCRIBERS) * ACC::TNx::value;
-                sT = tPS * SUBSCRIBERS;
+                sT = tPS * SUBSCRIBERS;  // 总任务数
+                
+                // 计算内部簿记长度
                 ilt = 1 + nLx + blocks + 2 * (gtQCl + E) + E * TCM * TNx;
             }
-        }
+        };
 
         Bookkeeping(BookType* const& _book, cuda::std::byte* const& _bookElement) :
         book(_book), bookElement(_bookElement){}

@@ -6,6 +6,21 @@
  * See the LICENSE file in the root directory for full terms.
  */
 
+/**
+ * @file fffn.cuh
+ * @brief Fused Feed-Forward Network (FFFN) implementation
+ * 
+ * This file contains the implementation of a fused feed-forward network layer with:
+ * - On-demand tile scheduling
+ * - Two-stage GEMM operations (up-projection and down-projection)
+ * - Asynchronous execution with synchronization mechanisms
+ * 
+ * The implementation is optimized for CUDA architectures with:
+ * - Efficient shared memory usage
+ * - Block-level parallelism
+ * - Register tiling optimizations
+ */
+
 //
 // Created by oja7 on 3/3/25.
 //
@@ -21,28 +36,46 @@
 #include "../os/processor/gemm.cuh"
 #include "../os/processor/processor.cuh"
 namespace kleos {
-    /// fused ffn with on-demand tile scheduling
+    /**
+     * @brief Fused Feed-Forward Network kernel
+     * @tparam M Sequence length dimension
+     * @tparam N Projection dimension
+     * @tparam K Hidden dimension  
+     * @tparam Element Data type for computation
+     * 
+     * This kernel implements a fused feed-forward network with:
+     * - Two GEMM operations (up and down projections)
+     * - On-demand tile scheduling
+     * - Asynchronous execution with efficient synchronization
+     * 
+     * @param iP Input pointer (activations, up weights, down weights, biases)
+     * @param oP Output pointer
+     */
     template<
         unsigned int M = ACC::S::value,
-        unsigned int N = ACC::P::value,
+        unsigned int N = ACC::P::value, 
         unsigned int K = ACC::H::value,
         typename Element = ACC::Element
     >
     __global__ __maxnreg__(ACC::PeakHardware::registers::value) void fffn(
-        const void* __restrict__ iP /* A, B, D*/, void* __restrict__ oP /*C*/) {
+        const void* __restrict__ iP /* Input pointers: [activations, up weights, down weights, up bias, down bias] */, 
+        void* __restrict__ oP /* Output pointer */) {
+        // Kernel configuration constants
         constexpr unsigned int blocks = ACC::PeakHardware::OS::processorBlocks::value;
         constexpr unsigned int sharedSize = ACC::sharedSize::value;
-        __shared__ __align__(16) Element workspace[sharedSize / sizeof(Element)];
-        __shared__ __align__(16) uint tQ[ACC::TMU::value];
+        
+        // Shared memory allocations
+        __shared__ __align__(16) Element workspace[sharedSize / sizeof(Element)]; // Shared workspace for GEMM operations
+        __shared__ __align__(16) uint tQ[ACC::TMU::value]; // Task queue for asynchronous execution
         using Operation = BlockMM<ACC::ActivationOp, Element>;
         using OperationX = BlockMM<ACC::ActivationOpX, Element>;
 
-        // we require M, N, K to be evenly divisible by corresponding block tiling dimensions
-        constexpr auto tilesM = M / cute::get<0>(typename Operation::TilerOut{});
-        constexpr auto tilesN = N / cute::get<1>(typename Operation::TilerOut{});
-        constexpr auto tilesK = K / cute::get<1>(typename Operation::TilerOut{});
-        constexpr auto tiles = tilesM * tilesN;
-        constexpr auto tiles2 = tilesM * tilesK;
+        // Calculate tiling dimensions - ensure M,N,K are divisible by block tiling dimensions
+        constexpr auto tilesM = M / cute::get<0>(typename Operation::TilerOut{}); // Number of tiles along M dimension
+        constexpr auto tilesN = N / cute::get<1>(typename Operation::TilerOut{}); // Number of tiles along N dimension
+        constexpr auto tilesK = K / cute::get<1>(typename Operation::TilerOut{}); // Number of tiles along K dimension
+        constexpr auto tiles = tilesM * tilesN;  // Total tiles for first GEMM
+        constexpr auto tiles2 = tilesM * tilesK; // Total tiles for second GEMM
         constexpr auto threads = Operation::Threads::value;
 
         const auto* __restrict__ pA = CONST_CAST_TO(Element, iP);
@@ -53,14 +86,17 @@ namespace kleos {
         auto* __restrict__ pC1 = bookkeeping.xM();
         auto* __restrict__ pC2 = CAST_TO(Element, oP);
 
-        constexpr auto tSCl = cute::min(tilesK, blocks);
+        // Synchronization tensor for tracking tile completion
+        constexpr auto tSCl = cute::min(tilesK, blocks); // Number of synchronization columns
         const auto tSync = make_tensor(cute::make_gmem_ptr(bookkeeping.tSA()),
             cute::Layout<cute::Shape<cute::Int<tSCl>, cute::Int<tilesM>>,
-                cute::Stride<cute::Int<tilesM>, cute::_1>>{});
+                cute::Stride<cute::Int<tilesM>, cute::_1>>{}); // [tSCl x tilesM] synchronization tensor
 
-        constexpr auto bL = tiles / blocks;
+        // Process full blocks of tiles
+        constexpr auto bL = tiles / blocks; // Number of full blocks
         for (uint i = 0; i < bL; ++i) {
-            const auto tileIdx = blockIdx.x + i * blocks;
+            const auto tileIdx = blockIdx.x + i * blocks; // Current tile index
+            // Execute first GEMM (up projection)
             processor::sfGET<Operation, M, N, K>(workspace, pA, pB1, pC1, pD1, tileIdx);
             __syncthreads();
             if (constexpr auto wS = 32; threadIdx.x / wS == 0) {
